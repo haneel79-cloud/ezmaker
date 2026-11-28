@@ -1072,6 +1072,7 @@
     // =========================================================================
     let port, reader, inputDone, inputStream;
     let isConnected = false, isStreaming = false;
+    let isReadingLoopActive = false;
 
     // [장치 연결/해제] 버튼 — 연결 후에는 [＋ 장치 추가]로 동작하고 별도 [❌ 연결 해제] 버튼이 해제를 담당
     document.getElementById('btnConnect').addEventListener('click', async () => {
@@ -1085,8 +1086,14 @@
           await port.open({ baudRate: 115200 }); // 통신 속도: 반드시 115200
           isConnected = true;
           registerDeviceEntry(port, '이지메이커 보드 #1', true);
-          updateMainState('connected');
-          showToast("이지메이커 보드가 연결되었습니다 (115200 bps).", "ok");
+
+          // 연결 즉시 실시간 측정 자동 시작 (별도 시작 버튼을 누르지 않아도 바로 계측)
+          if (state.isDemoRunning) stopDemoMode();
+          isStreaming = true;
+          if (state.startTimeMs === null) state.startTimeMs = performance.now();
+          startReading();
+          updateMainState('streaming');
+          showToast("이지메이커 보드가 연결되어 실시간 측정을 시작합니다 (115200 bps).", "ok");
         } catch (e) {
           console.error("연결 에러:", e);
           if (e && e.name !== 'NotFoundError') {
@@ -1105,19 +1112,18 @@
       if (!isStreaming) {
         isStreaming = true;
         if (state.startTimeMs === null) state.startTimeMs = performance.now();
-        if (port) startReading();
-        state.devices.forEach(d => { if (!d.isPrimary && d.port) startExtraPortReading(d); });
+        if (port && !isReadingLoopActive) startReading();
+        state.devices.forEach(d => { if (!d.isPrimary && d.port && !d.readingActive) startExtraPortReading(d); });
         updateMainState('streaming');
       } else {
         isStreaming = false;
-        stopReading();
-        stopAllExtraReadings();
         updateMainState('connected');
       }
     });
 
     async function disconnectSerial() {
-      if (isStreaming) await stopReading();
+      isStreaming = false;
+      await stopReading();
       await stopAllExtraReadings(true);
       if (port) {
         try { await port.close(); } catch (e) {}
@@ -1136,6 +1142,7 @@
         if (inputDone) await inputDone.catch(() => {});
         reader = null;
       }
+      isReadingLoopActive = false;
     }
 
     // 수신 문자열을 '\n' 기준 줄 단위로 잘라주는 변환기
@@ -1143,15 +1150,16 @@
       constructor() { this.container = ''; }
       transform(chunk, controller) {
         this.container += chunk;
-        const lines = this.container.split('\n');
+        const lines = this.container.split(/\r?\n/);
         this.container = lines.pop();
         lines.forEach(line => controller.enqueue(line));
       }
-      flush(controller) { controller.enqueue(this.container); }
+      flush(controller) { if (this.container) controller.enqueue(this.container); }
     }
 
     async function startReading() {
-      if (!port || !port.readable) return;
+      if (!port || !port.readable || isReadingLoopActive) return;
+      isReadingLoopActive = true;
       const textDecoder = new TextDecoderStream();
       inputDone = port.readable.pipeTo(textDecoder.writable);
       inputStream = textDecoder.readable.pipeThrough(new TransformStream(new LineBreakTransformer()));
@@ -1165,6 +1173,7 @@
       } catch (e) {
         console.error(e);
       } finally {
+        isReadingLoopActive = false;
         try { reader.releaseLock(); } catch (e) {}
       }
     }
@@ -1172,7 +1181,11 @@
     // [여기만 구현] 한 줄(예: "10.5, 20, 30")을 받아 화면을 업데이트
     function processData(dataStr) {
       if (!isStreaming) return;
-      const values = dataStr.split(',').map(v => parseFloat(v.trim()));
+      const cleaned = dataStr.replace(/\r/g, '').trim();
+      if (!cleaned) return;
+      const tokens = cleaned.split(',').map(v => v.trim()).filter(v => v !== '');
+      if (tokens.length === 0) return;
+      const values = tokens.map(v => parseFloat(v));
       if (values.some(v => Number.isNaN(v))) return;  // 불완전한 줄은 무시
       // values[0], values[1], ... 를 '사용 센서' 순서대로 그래프/표/카드에 반영
       ingestSensorFrame(values);
@@ -1272,10 +1285,8 @@
         await extraPort.open({ baudRate: 115200 });
         const devNum = state.devices.length + 1;
         registerDeviceEntry(extraPort, `이지메이커 보드 #${devNum}`, false);
-        if (isStreaming) {
-          const entry = state.devices[state.devices.length - 1];
-          startExtraPortReading(entry);
-        }
+        const entry = state.devices[state.devices.length - 1];
+        startExtraPortReading(entry);
         updateMainState(isStreaming ? 'streaming' : 'connected');
         showToast(`추가 장치(보드 #${devNum})가 연결되었습니다.`, "ok");
       } catch (e) {
@@ -1286,7 +1297,8 @@
     }
 
     async function startExtraPortReading(devEntry) {
-      if (!devEntry.port || !devEntry.port.readable) return;
+      if (!devEntry.port || !devEntry.port.readable || devEntry.readingActive) return;
+      devEntry.readingActive = true;
       const decoder = new TextDecoderStream();
       devEntry.inputDone = devEntry.port.readable.pipeTo(decoder.writable);
       const stream = decoder.readable.pipeThrough(new TransformStream(new LineBreakTransformer()));
@@ -1300,6 +1312,7 @@
       } catch (e) {
         console.error(e);
       } finally {
+        devEntry.readingActive = false;
         try { devEntry.reader.releaseLock(); } catch (e) {}
       }
     }
@@ -1312,6 +1325,7 @@
             if (dev.inputDone) await dev.inputDone.catch(() => {});
             dev.reader = null;
           }
+          dev.readingActive = false;
           if (closePorts && dev.port) {
             try { await dev.port.close(); } catch (e) {}
           }
@@ -1370,13 +1384,13 @@
     function ingestSensorFrame(rawValues) {
       const now = performance.now();
       const intervalMs = Math.max(10, state.sampleIntervalSec * 1000);
-      if (now - state.lastAcceptedTime < intervalMs * 0.85) return;
+      if (state.lastAcceptedTime > 0 && (now - state.lastAcceptedTime) < intervalMs * 0.85) return;
       state.lastAcceptedTime = now;
 
       if (state.startTimeMs === null) state.startTimeMs = now;
       const elapsedSec = Number(((now - state.startTimeMs) / 1000).toFixed(2));
 
-      // 9개 채널 매핑 (부족한 열은 직전값 또는 0 보완)
+      // 9개 채널 매핑 (전송된 열 수만큼 반영하고, 미전송 열은 직전값 또는 0 유지)
       const normalized = new Array(9).fill(0).map((_, idx) => {
         if (idx < rawValues.length && !Number.isNaN(rawValues[idx])) {
           return Number(rawValues[idx].toFixed(2));
@@ -2607,8 +2621,6 @@
     document.getElementById('btnPause').addEventListener('click', () => {
       if (!isStreaming) return;
       isStreaming = false;
-      if (port) stopReading();
-      stopAllExtraReadings();
       updateMainState(isConnected ? 'connected' : 'disconnected');
       showToast('측정이 일시정지되었습니다.', 'info');
     });
@@ -2616,6 +2628,7 @@
     document.getElementById('btnReset').addEventListener('click', () => {
       state.records = [];
       state.latestValues = new Array(9).fill(null);
+      state.lastAcceptedTime = 0;
       state.startTimeMs = isStreaming ? performance.now() : null;
       state.demoTick = 0;
       state.viewport = { startIdx: 0, endIdx: 0, followLatest: true };
